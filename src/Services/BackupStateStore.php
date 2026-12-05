@@ -12,14 +12,17 @@ use Throwable;
  * results without rerunning checks on every request.
  *
  * Storage location, in priority order:
- *   1. First local disk listed in config('backup.backup.destination.disks'),
- *      written to <backupName>/laravel-backup-viewer-state.json so the file lives
- *      next to the .zip backups it describes.
- *   2. storage_path('app/backup-viewer/backup-state.json') fallback when
- *      no local backup disk is configured (remote-only setups).
+ *   1. First disk listed in config('backup.backup.destination.disks'), local
+ *      or remote, written to <backupName>/laravel-backup-viewer-state.json so
+ *      the file lives next to the .zip backups it describes. On a remote disk
+ *      every server sees the same state, so a scheduler on one server and the
+ *      page on another agree, and a deploy doesn't wipe it. spatie only counts
+ *      .zip files, so backup:clean and the monitor ignore it.
+ *   2. storage_path('app/backup-viewer/backup-state.json') fallback when no
+ *      backup disk resolves.
  *
- * Writes are atomic (tmp + rename) so concurrent listeners can never leave
- * the file half-written.
+ * Writes go to a temp file that is then moved into place, so a reader never
+ * sees a half-written file on a local disk.
  *
  * Shape:
  * {
@@ -48,14 +51,10 @@ class BackupStateStore
 
     public function read(): array
     {
-        $path = $this->absolutePath();
-
-        if (! is_file($path)) {
-            return $this->empty();
-        }
+        [$disk, $relative] = $this->resolveLocation();
 
         try {
-            $data = json_decode((string) @file_get_contents($path), true, 16, JSON_THROW_ON_ERROR);
+            $data = json_decode((string) $disk->get($relative), true, 16, JSON_THROW_ON_ERROR);
         } catch (Throwable) {
             return $this->empty();
         }
@@ -139,22 +138,18 @@ class BackupStateStore
     }
 
     /**
-     * Absolute filesystem path where the state JSON lives. Public for tests
-     * and to surface the location to operators when debugging.
+     * Path of the state JSON on its disk, prefixed with the disk's root or
+     * bucket. Public for tests and to surface the location when debugging.
      */
     public function absolutePath(): string
     {
         [$disk, $relative] = $this->resolveLocation();
 
-        if ($disk instanceof FilesystemAdapter) {
-            return $disk->path($relative);
-        }
-
-        return storage_path('app/backup-viewer/backup-state.json');
+        return $disk->path($relative);
     }
 
     /**
-     * @return array{0: FilesystemAdapter|null, 1: string} [disk, relativePath]
+     * @return array{0: FilesystemAdapter, 1: string} [disk, relativePath]
      */
     private function resolveLocation(): array
     {
@@ -162,13 +157,8 @@ class BackupStateStore
         $backupName = (string) config('backup.backup.name', config('app.name', 'laravel-backup'));
 
         foreach ($disks as $diskName) {
-            $diskName = (string) $diskName;
-            if (config("filesystems.disks.{$diskName}.driver") !== 'local') {
-                continue;
-            }
-
             try {
-                $disk = Storage::disk($diskName);
+                $disk = Storage::disk((string) $diskName);
             } catch (Throwable) {
                 continue;
             }
@@ -178,7 +168,7 @@ class BackupStateStore
             }
         }
 
-        return [null, ''];
+        return [Storage::build(['driver' => 'local', 'root' => storage_path('app/backup-viewer')]), 'backup-state.json'];
     }
 
     private function empty(): array
@@ -192,26 +182,17 @@ class BackupStateStore
 
     private function write(array $state): void
     {
-        $path = $this->absolutePath();
-        $dir = dirname($path);
+        [$disk, $relative] = $this->resolveLocation();
+        $tmp = $relative.'.tmp.'.bin2hex(random_bytes(4));
 
-        if (! is_dir($dir) && ! @mkdir($dir, 0775, true) && ! is_dir($dir)) {
-            return;
-        }
+        try {
+            $json = json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
 
-        $tmp = $path.'.tmp.'.bin2hex(random_bytes(4));
-        $json = json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
-
-        if ($json === false) {
-            return;
-        }
-
-        if (@file_put_contents($tmp, $json) === false) {
-            return;
-        }
-
-        if (! @rename($tmp, $path)) {
-            @unlink($tmp);
+            if ($disk->put($tmp, $json) && ! $disk->move($tmp, $relative)) {
+                $disk->delete($tmp);
+            }
+        } catch (Throwable) {
+            // A failed write only costs the page its status, so it never breaks the backup run.
         }
     }
 }

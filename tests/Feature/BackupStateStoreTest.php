@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Storage;
 use Webhub\BackupViewer\Services\BackupStateStore;
 
 beforeEach(function (): void {
@@ -116,4 +117,16 @@ it('survives a corrupt state file by returning the empty shape', function (): vo
         'lastSuccessfulRun' => null,
         'lastMonitor' => null,
     ]);
+});
+
+it('keeps the state on the first backup disk when that disk is remote', function (): void {
+    config()->set('filesystems.disks.test-remote', ['driver' => 's3']);
+    config()->set('backup.backup.destination.disks', ['test-remote', 'test-local']);
+    Storage::fake('test-remote');
+
+    $store = new BackupStateStore;
+    $store->recordBackupSuccess('test-remote', 'fixture-app', 1_700_000_000);
+
+    expect(Storage::disk('test-remote')->allFiles())->toBe(['fixture-app/'.BackupStateStore::FILENAME]);
+    expect((new BackupStateStore)->read()['lastSuccessfulRun']['at'])->toBe(1_700_000_000);
 });
